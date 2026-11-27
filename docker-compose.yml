@@ -1,0 +1,16 @@
+services:
+  inspection-web:
+    build: .
+    image: inspection-web:latest
+    container_name: inspection-web
+    ports:
+      - "8000:8000"
+    environment:
+      INSPECTION_DB: /data/inspection.db
+      INSPECTION_MONTH: ""
+    volumes:
+      - inspection-data:/data
+    restart: unless-stopped
+
+volumes:
+  inspection-data:

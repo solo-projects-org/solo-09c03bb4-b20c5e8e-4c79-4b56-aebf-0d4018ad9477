@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>道岔巡检供数台 · {{ d.month }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>道岔巡检供数台</h1>
+  <p class="sub">统计月份 <b>{{ d.month }}</b> · 流水水位 seq=<b>{{ d.seq }}</b> · 同一道岔跨工班只算一台</p>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+    <section class="flashes">
+      {% for category, msg in messages %}
+        <div class="flash {{ category }}">{{ msg }}</div>
+      {% endfor %}
+    </section>
+  {% endif %}
+{% endwith %}
+
+<section class="grid">
+  <div class="card span2">
+    <h2>各车间现行去重台数 <span class="hint">（直接读 workshop_count，不重扫明细）</span></h2>
+    <table>
+      <thead><tr><th>车间</th><th>去重台数</th><th>道岔明细（引用笔数）</th></tr></thead>
+      <tbody>
+      {% for w in d.workshops %}
+        <tr>
+          <td>{{ w.name }}</td>
+          <td class="num big">{{ w.distinct_switches }}</td>
+          <td>
+            {% for s in d.switches_per_workshop.get(w.id, []) %}
+              <span class="chip">{{ s.switch_no }} ×{{ s.ref_count }}</span>
+            {% else %}
+              <span class="muted">—</span>
+            {% endfor %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>现行工班归属</h2>
+    <table>
+      <thead><tr><th>工班</th><th>归属车间</th><th>有效笔数</th><th>涉及道岔</th></tr></thead>
+      <tbody>
+      {% for t in d.teams %}
+        <tr>
+          <td>{{ t.name }}</td>
+          <td>{{ t.workshop_name }}</td>
+          <td class="num">{{ t.active_records }}</td>
+          <td class="num">{{ t.active_switches }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>补录巡检</h2>
+    <form method="post" action="{{ url_for('add_inspection') }}" class="stack">
+      <label>记录号 <input name="record_no" required placeholder="如 JL-2026-0010"></label>
+      <label>工班
+        <select name="team_id" required>
+          {% for t in d.teams %}
+            <option value="{{ t.id }}">{{ t.name }}（{{ t.workshop_name }}）</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>道岔号 <input name="switch_no" required placeholder="如 105#"></label>
+      <button type="submit">提交补录</button>
+      <p class="hint">同一记录号重送不会重复入账；已撤回的记录号重送会原地恢复。</p>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>按记录号撤回</h2>
+    <form method="post" action="{{ url_for('withdraw') }}" class="stack">
+      <label>记录号 <input name="record_no" required placeholder="如 JL-2026-0002"></label>
+      <button type="submit" class="secondary">撤回该笔</button>
+      <p class="hint">撤回会同步扣减引用；车间内无人再巡该道岔时，去重台数才减 1。</p>
+    </form>
+  </div>
+
+  <div class="card span2">
+    <h2>工班划转车间 <span class="hint">（两阶段：先准备预计算，再生效；写事务内不重扫明细）</span></h2>
+    <form method="post" action="{{ url_for('prepare_transfer') }}" class="inline">
+      <label>工班
+        <select name="team_id" required>
+          {% for t in d.teams %}
+            <option value="{{ t.id }}">{{ t.name }}（现属 {{ t.workshop_name }}）</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>划给
+        <select name="to_workshop_id" required>
+          {% for w in d.workshops %}
+            <option value="{{ w.id }}">{{ w.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit">准备划转</button>
+    </form>
+
+    <h3>划转单</h3>
+    <table>
+      <thead><tr><th>单号</th><th>工班</th><th>路径</th><th>状态</th><th>水位</th><th>预计算</th><th>操作</th></tr></thead>
+      <tbody>
+      {% for tr in d.transfers %}
+        <tr>
+          <td>#{{ tr.id }}</td>
+          <td>{{ tr.team_name }}</td>
+          <td>{{ tr.from_name }} → {{ tr.to_name }}</td>
+          <td><span class="status {{ tr.status }}">{{ tr.status }}</span></td>
+          <td class="num">{{ tr.prepare_seq }} → {{ tr.apply_seq if tr.apply_seq is not none else '—' }}</td>
+          <td class="small">
+            {% if tr.status == 'PENDING' %}
+              源 {{ tr.detail_obj.source_delta }} 台 / 目标 +{{ tr.detail_obj.target_delta }} 台
+            {% else %}
+              {{ tr.detail_obj.reason if tr.detail_obj.reason else '已生效' }}
+            {% endif %}
+          </td>
+          <td>
+            {% if tr.status == 'PENDING' %}
+              <form method="post" action="{{ url_for('apply_transfer', transfer_id=tr.id) }}" class="inline">
+                <button type="submit">确认生效</button>
+                <button type="submit" name="force_fail" value="1" class="danger">模拟失败</button>
+              </form>
+              <form method="post" action="{{ url_for('cancel_transfer', transfer_id=tr.id) }}" class="inline">
+                <button type="submit" class="secondary">取消准备</button>
+              </form>
+            {% else %}
+              <span class="muted">已闭环</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7" class="muted">暂无划转单</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card span3">
+    <h2>巡检改动流水（最近 15 笔，含当时归属下台数快照）</h2>
+    <table>
+      <thead><tr><th>seq</th><th>时间</th><th>事件</th><th>记录号</th><th>工班/车间（当时归属）</th><th>道岔</th><th>结果</th><th>车间台数快照</th><th>挂起划转单</th></tr></thead>
+      <tbody>
+      {% for l in d.ledger %}
+        <tr>
+          <td class="num">{{ l.seq }}</td>
+          <td class="small">{{ l.event_time }}</td>
+          <td>{{ l.event_type }}</td>
+          <td>{{ l.record_no }}</td>
+          <td class="small">{{ l.team_name }} / {{ l.workshop_name }}</td>
+          <td>{{ l.switch_no or '—' }}</td>
+          <td><span class="status {{ l.result }}">{{ l.result }}</span></td>
+          <td class="num big">{{ l.workshop_count_after }}</td>
+          <td class="num">{{ l.pending_transfer_id if l.pending_transfer_id is not none else '—' }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="9" class="muted">暂无流水</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<footer>
+  <p class="hint">数据保存在 SQLite（INSPECTION_DB），当前统计月份由环境变量 INSPECTION_MONTH 或系统日期决定。</p>
+</footer>
+</body>
+</html>
