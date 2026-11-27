@@ -123,11 +123,15 @@ def create_app() -> Flask:
             flash(f"划转失败：{exc}", "error")
             return redirect(url_for("index"))
         if res["result"] == services.FAILED:
-            flash(
-                f"划转单 {transfer_id} 失败/作废：{res.get('reason')}。"
-                "工班仍按原归属供数，已入账的巡检改动不撤销。",
-                "error",
-            )
+            if res.get("noop"):
+                # 已取消/被新单取代的旧单：提示已作废，按已入账数据供数
+                flash(f"划转单 {transfer_id}：{res.get('reason')}。", "warn")
+            else:
+                flash(
+                    f"划转单 {transfer_id} 失败/作废：{res.get('reason')}。"
+                    "工班仍按原归属供数，已入账的巡检改动不撤销。",
+                    "error",
+                )
         elif res.get("noop"):
             flash(
                 f"划转单 {transfer_id}：{res.get('reason')}，未做任何改动。",
@@ -136,7 +140,9 @@ def create_app() -> Flask:
         else:
             flash(
                 f"划转生效（单号 {transfer_id}）：工班已划归新车间，"
-                f"源车间现行台数 {res['from_count']}，目标车间现行台数 {res['to_count']}。",
+                f"源车间减 {res['moved_switches']} 台、目标车间增 "
+                f"{res['gained_switches']} 台；源车间现行台数 "
+                f"{res['from_count']}，目标车间现行台数 {res['to_count']}。",
                 "ok",
             )
         return redirect(url_for("index"))
@@ -145,11 +151,15 @@ def create_app() -> Flask:
     def cancel_transfer(transfer_id: int):
         conn = get_conn()
         try:
-            services.cancel_transfer(conn, transfer_id)
+            res = services.cancel_transfer(conn, transfer_id)
         except ValueError as exc:
             flash(f"取消失败：{exc}", "error")
             return redirect(url_for("index"))
-        flash(f"划转单 {transfer_id} 已取消，归属与台数均未变化。", "warn")
+        if res.get("noop"):
+            # 确认已先入账等迟到取消：提示现状，不做改动
+            flash(f"划转单 {transfer_id}：{res.get('reason')}。", "warn")
+        else:
+            flash(f"划转单 {transfer_id} 已取消，归属与台数均未变化。", "warn")
         return redirect(url_for("index"))
 
     @app.route("/healthz")

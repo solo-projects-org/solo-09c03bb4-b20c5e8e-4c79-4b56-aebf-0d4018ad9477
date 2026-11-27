@@ -441,17 +441,32 @@ def _fail_transfer(
 def apply_transfer(
     conn: sqlite3.Connection, transfer_id: int, force_fail: bool = False
 ) -> dict:
-    """写阶段：单事务按预计算方案做增量更新，不重扫 inspection 明细。"""
+    """写阶段：单事务按预计算的引用笔数 + 确认时的实际引用做增量更新，
+    不重扫 inspection 明细。
+
+    方案里的 source_refs_before / target_had 只是准备时的快照；确认时同号
+    道岔的引用可能已被其他工班的划转单改过。这里一律以确认时 switch_ref
+    的实际行为准：源车间减去本工班引用后归零才删行减台，目标车间按是否
+    已有该道岔决定累加还是新增。因此不同工班的待生效单可以依次确认，
+    无需因前一单改了引用而重新准备。
+    """
     tr = conn.execute(
         "SELECT * FROM transfer WHERE id=?", (transfer_id,)
     ).fetchone()
     if tr is None:
         raise ValueError("划转单不存在")
     if tr["status"] != PENDING:
+        if tr["status"] == EFFECTIVE:
+            reason = "该单已生效，无需重复确认"
+        else:
+            reason = (
+                "旧单已作废（人工取消/被新单取代/准备期有改动），"
+                "按已入账的归属和台数供数；如有新单，照常确认新单即可"
+            )
         return {
             "result": tr["status"],
             "transfer_id": transfer_id,
-            "reason": f"划转单已闭环（{tr['status']}），不能重复生效",
+            "reason": reason,
             "noop": True,
         }
 
@@ -489,37 +504,51 @@ def apply_transfer(
                 conn, transfer_id, "工班归属已变化，划转单作废"
             )
 
-        # 3) 按预计算方案增量维护 switch_ref / workshop_count（不查明细表）
+        # 3) 按预计算的引用笔数，结合确认时的实际引用增量维护
+        #    switch_ref / workshop_count（不查 inspection 明细表）。
+        #    准备后其他工班的划转单可能已改过同号道岔的引用，
+        #    因此以当前实际行为准，而不是准备时的快照。
+        moved = 0
+        gained = 0
         for p in plan:
             sw = p["switch_no"]
             n = int(p["team_refs"])
 
-            if p["source_loses"]:
-                src = conn.execute(
-                    "SELECT ref_count FROM switch_ref "
-                    "WHERE month=? AND workshop_id=? AND switch_no=?",
-                    (month, from_ws, sw),
-                ).fetchone()
-                if src is None or int(src["ref_count"]) != p["source_refs_before"]:
-                    raise RuntimeError(f"源车间道岔 {sw} 引用数与预计算不一致")
-                conn.execute(
-                    "DELETE FROM switch_ref "
-                    "WHERE month=? AND workshop_id=? AND switch_no=?",
-                    (month, from_ws, sw),
-                )
-                conn.execute(
-                    "UPDATE workshop_count SET distinct_switches = "
-                    "distinct_switches - 1 WHERE month=? AND workshop_id=?",
-                    (month, from_ws),
-                )
-            else:
-                conn.execute(
-                    "UPDATE switch_ref SET ref_count = ref_count - ? "
-                    "WHERE month=? AND workshop_id=? AND switch_no=?",
-                    (n, month, from_ws, sw),
-                )
+            # 源车间：减去本工班的 n 笔引用；归零则整台划走（删行、台数 -1）
+            src = conn.execute(
+                "SELECT ref_count FROM switch_ref "
+                "WHERE month=? AND workshop_id=? AND switch_no=?",
+                (month, from_ws, sw),
+            ).fetchone()
+            if src is not None:
+                remaining = int(src["ref_count"]) - n
+                if remaining > 0:
+                    conn.execute(
+                        "UPDATE switch_ref SET ref_count=? "
+                        "WHERE month=? AND workshop_id=? AND switch_no=?",
+                        (remaining, month, from_ws, sw),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM switch_ref "
+                        "WHERE month=? AND workshop_id=? AND switch_no=?",
+                        (month, from_ws, sw),
+                    )
+                    conn.execute(
+                        "UPDATE workshop_count SET distinct_switches = "
+                        "distinct_switches - 1 WHERE month=? AND workshop_id=?",
+                        (month, from_ws),
+                    )
+                    moved += 1
 
-            if p["target_had"]:
+            # 目标车间：已有该道岔（含前一单刚划入的）则累加引用，
+            # 否则新增一行、台数 +1
+            tgt = conn.execute(
+                "SELECT ref_count FROM switch_ref "
+                "WHERE month=? AND workshop_id=? AND switch_no=?",
+                (month, to_ws, sw),
+            ).fetchone()
+            if tgt is not None:
                 conn.execute(
                     "UPDATE switch_ref SET ref_count = ref_count + ? "
                     "WHERE month=? AND workshop_id=? AND switch_no=?",
@@ -536,14 +565,27 @@ def apply_transfer(
                     "distinct_switches + 1 WHERE month=? AND workshop_id=?",
                     (month, to_ws),
                 )
+                gained += 1
 
-        # 4) 归属与划转单同时更新
+        # 4) 归属与划转单同时更新，实际台数结果一并入账
+        from_count = _workshop_count(conn, month, from_ws)
+        to_count = _workshop_count(conn, month, to_ws)
+        detail["applied"] = {
+            "moved_switches": moved,
+            "gained_switches": gained,
+            "from_count": from_count,
+            "to_count": to_count,
+        }
         conn.execute(
             "UPDATE team SET workshop_id=? WHERE id=?", (to_ws, team_id)
         )
         conn.execute(
-            "UPDATE transfer SET status=?, apply_seq=?, applied_at=? WHERE id=?",
-            (EFFECTIVE, _seq(conn), _now(), transfer_id),
+            "UPDATE transfer SET status=?, apply_seq=?, applied_at=?, detail=? "
+            "WHERE id=?",
+            (
+                EFFECTIVE, _seq(conn), _now(),
+                json.dumps(detail, ensure_ascii=False), transfer_id,
+            ),
         )
         conn.commit()
         return {
@@ -552,10 +594,10 @@ def apply_transfer(
             "team_id": team_id,
             "from_workshop_id": from_ws,
             "to_workshop_id": to_ws,
-            "moved_switches": sum(1 for p in plan if p["source_loses"]),
-            "gained_switches": sum(1 for p in plan if not p["target_had"]),
-            "from_count": _workshop_count(conn, month, from_ws),
-            "to_count": _workshop_count(conn, month, to_ws),
+            "moved_switches": moved,
+            "gained_switches": gained,
+            "from_count": from_count,
+            "to_count": to_count,
         }
     except Exception:
         conn.rollback()
@@ -568,8 +610,21 @@ def cancel_transfer(conn: sqlite3.Connection, transfer_id: int) -> dict:
     ).fetchone()
     if tr is None:
         raise ValueError("划转单不存在")
+    if tr["status"] == EFFECTIVE:
+        # 确认已先入账：迟到的取消不改变已生效状态
+        return {
+            "result": EFFECTIVE,
+            "transfer_id": transfer_id,
+            "reason": "单据已生效，保留已生效状态",
+            "noop": True,
+        }
     if tr["status"] != PENDING:
-        raise ValueError(f"划转单状态为 {tr['status']}，不能取消")
+        return {
+            "result": tr["status"],
+            "transfer_id": transfer_id,
+            "reason": "划转单已闭环，无需取消",
+            "noop": True,
+        }
     return _fail_transfer(conn, transfer_id, "人工取消划转准备")
 
 

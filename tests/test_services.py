@@ -8,6 +8,10 @@
 5. 准备期有改动 -> 生效作废，原归属供数、改动不撤销
 6. 模拟划转失败 -> 原归属供数、改动不撤销
 7. 网页读数来自 workshop_count，且与 switch_ref 始终自洽
+8. 两张不同工班的划转单依次确认：后一单按确认时实际引用更新两边台数，
+   不因前一单改了同号道岔引用而多算一台或报错
+9. 已取消/被取代的旧单确认 -> 提示已作废的 noop；新单照常生效
+10. 确认先入账后迟到的取消 -> 提示已生效，保留已生效状态
 """
 from __future__ import annotations
 
@@ -49,10 +53,24 @@ class ServiceTest(unittest.TestCase):
     def withdraw(self, rec):
         return self.services.withdraw_inspection(self.conn, self.month, rec)
 
+    def prepare(self, team_name, workshop_name):
+        return self.services.prepare_transfer(
+            self.conn, self.month, self.team[team_name], self.ws[workshop_name]
+        )
+
+    def apply(self, transfer_id, force_fail=False):
+        return self.services.apply_transfer(self.conn, transfer_id, force_fail)
+
+    def cancel(self, transfer_id):
+        return self.services.cancel_transfer(self.conn, transfer_id)
+
     def count(self, workshop_name):
         return self.services._workshop_count(
             self.conn, self.month, self.ws[workshop_name]
         )
+
+    def affiliation(self, team_name):
+        return self.services._team_workshop(self.conn, self.team[team_name])
 
     def assert_refs_integrity(self):
         """workshop_count 必须等于 switch_ref 去重行数，且引用数为正。"""
@@ -272,6 +290,116 @@ class ServiceTest(unittest.TestCase):
             self.services._team_workshop(self.conn, self.team["六工班"]),
             self.ws["一车间"],
         )
+        self.assert_refs_integrity()
+
+    # ------------------------------------------------ 两单依次确认（本次修复）
+    def test_11_second_transfer_dedupes_source_by_actual_refs(self):
+        # 一车间：一工班巡 102#，二工班巡 102#、103#
+        self.add("R1", "一工班", "102#")
+        self.add("R2", "二工班", "102#")
+        self.add("R3", "二工班", "103#")
+        self.assertEqual(self.count("一车间"), 2)
+
+        prep_a = self.prepare("一工班", "二车间")
+        prep_b = self.prepare("二工班", "三车间")
+        # 依次确认：A 先把一工班的 102# 引用划走（一车间还剩二工班 1 笔）
+        out_a = self.apply(prep_a["transfer_id"])
+        self.assertEqual(out_a["result"], "EFFECTIVE")
+        self.assertEqual(self.count("一车间"), 2)   # 102#、103# 都还有人巡
+        self.assertEqual(self.count("二车间"), 1)   # 102#
+        # B 确认时 102# 在一车间实际只剩 1 笔：划走后必须删行减台，
+        # 不能按准备时快照残留 ref_count=0 让一车间多算一台
+        out_b = self.apply(prep_b["transfer_id"])
+        self.assertEqual(out_b["result"], "EFFECTIVE")
+        self.assertEqual(out_b["from_count"], 0)    # 102#、103# 全部划走
+        self.assertEqual(out_b["to_count"], 2)      # 三车间新增 102#、103#
+        self.assertEqual(self.count("一车间"), 0)
+        self.assertEqual(self.count("三车间"), 2)
+        self.assert_refs_integrity()
+
+    def test_12_second_transfer_to_same_target_merges_refs(self):
+        # 一工班、二工班都巡 102#，两张单都划到二车间
+        self.add("R1", "一工班", "102#")
+        self.add("R2", "二工班", "102#")
+        prep_a = self.prepare("一工班", "二车间")
+        prep_b = self.prepare("二工班", "二车间")
+        # A 生效后二车间已有 102#；B 确认时不得再 INSERT 同键行（主键冲突），
+        # 应累加引用且目标台数只加一次
+        self.assertEqual(self.apply(prep_a["transfer_id"])["result"], "EFFECTIVE")
+        out_b = self.apply(prep_b["transfer_id"])
+        self.assertEqual(out_b["result"], "EFFECTIVE")
+        self.assertEqual(out_b["gained_switches"], 0)  # 目标已有该台，不重复加
+        self.assertEqual(self.count("二车间"), 1)
+        self.assertEqual(self.count("一车间"), 0)
+        ref = self.conn.execute(
+            "SELECT ref_count FROM switch_ref WHERE month=? AND workshop_id=? "
+            "AND switch_no='102#'",
+            (self.month, self.ws["二车间"]),
+        ).fetchone()
+        self.assertEqual(int(ref["ref_count"]), 2)  # 两工班引用都到账
+        self.assert_refs_integrity()
+
+    def test_13_source_refs_changed_by_incoming_transfer_no_error(self):
+        # 三工班（二车间）巡 102#，一工班（一车间）巡 102#
+        self.add("R1", "三工班", "102#")
+        self.add("R2", "一工班", "102#")
+        prep_a = self.prepare("三工班", "一车间")   # 三工班划入一车间
+        prep_b = self.prepare("一工班", "二车间")   # 准备时一车间 102# 仅一工班 1 笔
+        # A 生效后一车间 102# 引用变 2，与 B 准备时快照(1)不一致：
+        # 旧实现在此抛“引用数与预计算不一致”；修复后按实际引用划走本工班部分
+        self.assertEqual(self.apply(prep_a["transfer_id"])["result"], "EFFECTIVE")
+        out_b = self.apply(prep_b["transfer_id"])
+        self.assertEqual(out_b["result"], "EFFECTIVE")
+        # 一车间还剩三工班划入的 1 笔引用，不能丢台
+        self.assertEqual(self.count("一车间"), 1)
+        # 二车间的 102# 行已被 A 删净，B 划入后重新新增一台
+        self.assertEqual(self.count("二车间"), 1)
+        self.assert_refs_integrity()
+
+    def test_14_stale_or_cancelled_transfer_apply_is_noop(self):
+        self.add("R1", "一工班", "101#")
+        prep1 = self.prepare("一工班", "二车间")
+        prep2 = self.prepare("一工班", "三车间")  # 同工班新单取代旧单
+        # 旧单确认：提示已作废，按已入账归属和台数供数，什么都不改
+        out_old = self.apply(prep1["transfer_id"])
+        self.assertEqual(out_old["result"], "FAILED")
+        self.assertTrue(out_old.get("noop"))
+        self.assertIn("作废", out_old["reason"])
+        self.assertEqual(self.affiliation("一工班"), self.ws["一车间"])
+        self.assertEqual(self.count("一车间"), 1)
+        self.assertEqual(self.count("三车间"), 0)
+        # 新单照常办理
+        out_new = self.apply(prep2["transfer_id"])
+        self.assertEqual(out_new["result"], "EFFECTIVE")
+        self.assertEqual(self.affiliation("一工班"), self.ws["三车间"])
+        self.assertEqual(self.count("三车间"), 1)
+        # 人工取消的单同理：确认是 noop
+        prep3 = self.prepare("五工班", "一车间")
+        self.cancel(prep3["transfer_id"])
+        out_c = self.apply(prep3["transfer_id"])
+        self.assertEqual(out_c["result"], "FAILED")
+        self.assertTrue(out_c.get("noop"))
+        self.assert_refs_integrity()
+
+    def test_15_late_cancel_after_effective_keeps_state(self):
+        self.add("R1", "一工班", "101#")
+        prep = self.prepare("一工班", "二车间")
+        out = self.apply(prep["transfer_id"])
+        self.assertEqual(out["result"], "EFFECTIVE")
+        # 确认已入账，迟到的取消：提示已生效，保留已生效状态
+        res = self.cancel(prep["transfer_id"])
+        self.assertTrue(res.get("noop"))
+        self.assertIn("已生效", res["reason"])
+        tr = self.conn.execute(
+            "SELECT status FROM transfer WHERE id=?", (prep["transfer_id"],)
+        ).fetchone()
+        self.assertEqual(tr["status"], "EFFECTIVE")
+        self.assertEqual(self.affiliation("一工班"), self.ws["二车间"])
+        self.assertEqual(self.count("一车间"), 0)
+        self.assertEqual(self.count("二车间"), 1)
+        # 已生效单重复确认也是 noop
+        again = self.apply(prep["transfer_id"])
+        self.assertTrue(again.get("noop"))
         self.assert_refs_integrity()
 
 

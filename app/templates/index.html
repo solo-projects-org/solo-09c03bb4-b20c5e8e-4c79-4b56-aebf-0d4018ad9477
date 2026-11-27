@@ -121,9 +121,16 @@
           <td class="num">{{ tr.prepare_seq }} → {{ tr.apply_seq if tr.apply_seq is not none else '—' }}</td>
           <td class="small">
             {% if tr.status == 'PENDING' %}
-              源 {{ tr.detail_obj.source_delta }} 台 / 目标 +{{ tr.detail_obj.target_delta }} 台
+              预计：源 {{ tr.detail_obj.source_delta }} 台 / 目标 +{{ tr.detail_obj.target_delta }} 台
+            {% elif tr.status == 'EFFECTIVE' %}
+              {% set ap = tr.detail_obj.get('applied') %}
+              {% if ap %}
+                实际：源 -{{ ap.moved_switches }} 台 / 目标 +{{ ap.gained_switches }} 台
+              {% else %}
+                已生效
+              {% endif %}
             {% else %}
-              {{ tr.detail_obj.reason if tr.detail_obj.reason else '已生效' }}
+              {{ tr.detail_obj.reason if tr.detail_obj.reason else '已作废' }}
             {% endif %}
           </td>
           <td>
